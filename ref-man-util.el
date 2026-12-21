@@ -30,6 +30,7 @@
 
 ;;; Code:
 
+(require 'dash)
 (require 'bibtex)
 
 (defconst ref-man-stop-words
@@ -12654,7 +12655,7 @@ With optional non-nil INVERSE, do the opposite and change B to A."
          (keys (if inverse (a-vals change-list) (a-keys change-list)))
          (keys (if ignore (-difference keys ignore) keys))
          (vals (if inverse (a-keys change-list) (a-vals change-list)))
-         (alist (-zip keys vals))
+         (alist (-zip-pair keys vals))
          (case-fold-search nil)
          (match-re (string-join keys "\\|")))
     (when (string-match-p match-re str)
@@ -12818,19 +12819,48 @@ the link are added to `ref-man-headings-before-pdf-open'."
     (when path
       (add-to-list 'ref-man-headings-before-pdf-open (list :heading heading :path path)))))
 
-(defun ref-man--post-json-synchronous (url data &optional silent)
+(defun ref-man--get-url-buffer-content (buf &optional json)
+  (with-current-buffer buf
+    (let ((text (progn (goto-char (point-min))
+                       (forward-paragraph)
+                       (buffer-substring-no-properties (point) (point-max)))))
+      (if json (json-read) text))))
+
+(defun ref-man--get-synchronous (url &optional silent)
+  (let ((url-request-extra-headers
+         `((,ref-man-py-token-header . ,ref-man-py-token))))
+    (with-current-buffer
+        (url-retrieve-synchronously url silent)
+      (goto-char (point-min))
+      (forward-paragraph)
+      (buffer-substring-no-properties (point) (point-max)))))
+
+(defun ref-man--get-synchronous-json (url &optional silent)
+  (let ((url-request-extra-headers
+         `((,ref-man-py-token-header . ,ref-man-py-token))))
+    (with-current-buffer
+        (url-retrieve-synchronously url silent)
+      (goto-char (point-min))
+      (forward-paragraph)
+      (json-read))))
+
+(defun ref-man--post-json-synchronous (url data &optional json silent)
   "Send an HTTP POST request to URL with DATA.
 
 DATA should be an alist of key-value pairs.  The request is sent
 content-type as application/json and DATA is encoded as json.
 
-Argument SILENT is passed on to `url-retrieve-synchronously'."
+Argument SILENT is passed on to `url-retrieve-synchronously'
+
+HEADERS are any extra headers to pass on to `url'."
   (let ((url-request-extra-headers
-         `(("Content-Type" . "application/json")))
+         `((,ref-man-py-token-header . ,ref-man-py-token)
+           ("Content-Type" . "application/json")))
         (url-request-method "POST")
         (url-request-data
          (encode-coding-string (json-encode-alist data) 'utf-8)))
-    (url-retrieve-synchronously url silent)))
+    (ref-man--get-url-buffer-content (url-retrieve-synchronously url silent) json)))
+
 
 (provide 'ref-man-util)
 

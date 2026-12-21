@@ -54,6 +54,16 @@ with version > 3.7.0."
   :type 'integer
   :group 'ref-man)
 
+(defcustom ref-man-py-token-file (expand-file-name "~/.ref-man/token")
+  "Token for authenticating with `ref-man-py'."
+  :type 'file
+  :group 'ref-man)
+
+(defcustom ref-man-py-token-header "Bearer"
+  "Token header key for `ref-man-py-token'."
+  :type 'string
+  :group 'ref-man)
+
 (defcustom ref-man-py-data-dir (expand-file-name "~/.ref-man/data/")
   "Server port on which to communicate with python server."
   :type 'directory
@@ -104,6 +114,9 @@ on the system."
   "Directory for storing logs."
   :type 'directory
   :group 'ref-man)
+
+(defvar ref-man-py-token nil
+  "Token for communicating with `ref-man-py' service.")
 
 ;; NOTE: External variables
 (defvar ref-man-pdf-proxy-port)         ; from `ref-man-url'
@@ -282,8 +295,7 @@ nil, `ref-man-py-data-dir' respectively by
   "Stop the python server by sending a shutdown command.
 This is sent via http and lets the server exit gracefully."
   (interactive)
-  (let ((buf (url-retrieve-synchronously (ref-man-py-url "shutdown"))))
-    (message (util/url-buffer-string buf))))
+  (message (ref-man--get-synchronous (ref-man-py-url "shutdown"))))
 
 (defun ref-man-py-kill-internal-process ()
   "Kill the internal python process process by sending SIGKILL."
@@ -354,6 +366,7 @@ data in multiple threads from supported APIs before preprocessing
 and consolidating.  It also maintains a local datastore."
   (interactive)
   ;; FIXME: for 'internal-error and 'external-error
+  (setq ref-man-py-token (shell-command-to-string (format "cat %s" ref-man-py-token-file)))
   (if (ref-man-py-server-running)
       (message (format "Found existing process running on port: %s"
                        ref-man-py-server-port))

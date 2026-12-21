@@ -42,10 +42,12 @@
 
 ;;; Code:
 
+(require 'cl-lib)
 (require 'util)
 (require 'ox)
 (require 'ox-gfm)
 (require 'yaml)                         ; TODO: yaml is actually not used
+(require 'ref-man-util)
 (require 'ref-man-core)
 
 (defcustom ref-man-export-blog-dir (expand-file-name "~/.ref-man/blog/")
@@ -1031,17 +1033,18 @@ See `ref-man-export-article' for details."
     (save-excursion
       (goto-char doc-root)
       (message "Exporting to PDF...")
-      (ref-man-export-article nil 'paper t t
-                              '(:with-src (ref-man-export-remove-src-blocks))
-                              no-cite force))))
+      (ref-man-export-article nil 'paper :no-urls t :no-gdrive t
+                              :ox-opts-list '(:with-src (ref-man-export-remove-src-blocks))
+                              :no-cite no-cite :force force))))
 
 (defun ref-man-export-paper-plain-no-urls (&optional buffer)
   "Export BUFFER as a plain research article.
 
 See `ref-man-export-paper-no-urls'."
   (interactive)
-  (ref-man-export-article buffer 'paper t t '(:with-src (ref-man-export-remove-src-blocks))
-                          nil nil t))
+  (ref-man-export-article buffer 'paper :no-urls t :no-gdrive t
+                          :ox-opts-list '(:with-src (ref-man-export-remove-src-blocks))
+                          :inhibit-display t))
 
 (defcustom ref-man-export-latex-table-template "\\begin{table}
 \\centering
@@ -1291,11 +1294,7 @@ REFS-STRING is references in yaml format."
    "\n+" "\n"
    (concat "---\n"
            (if abstract (concat "\nabstract: >\n" abstract) "")
-           (with-current-buffer
-               (ref-man--post-json-synchronous (ref-man-py-url "get_yaml") metadata)
-             (goto-char (point-min))
-             (re-search-forward "\r?\n\r?\n")
-             (concat (buffer-substring-no-properties (point) (point-max))  "\n"))
+           (concat (ref-man--post-json-synchronous (ref-man-py-url "get_yaml") metadata) "\n")
            (or refs-string "\n")
            "---")))
 
@@ -1434,10 +1433,10 @@ CHECKSUM is the current data checksum."
                       (string-join (-take n title-words) "-")))))))
 
 (defun ref-man-export-determine-md-file (type out-dir title-words checksum with-checksum)
-  (let ((out-file (org-entry-get (point) "OUTFILE"))
+  (let ((md-file (org-entry-get (point) "MD_FILE"))
         (n ref-man-export-truncate-filenames-length))
-    (if (and out-file (string-suffix-p ".md" out-file))
-        out-file
+    (if (and md-file (string-suffix-p ".md" md-file))
+        md-file
       (pcase type
         ('blog (path-join out-dir (concat (string-join title-words "-") ".md")))
         (_ (path-join out-dir (concat
@@ -1572,6 +1571,188 @@ These options are set in `ref-man-export-article'."
           (insert msg)
           (ansi-color-apply-on-region (point-min) (point-max)))))))
 
+(defun ref-man-export--gather-options (bufferp type &rest kwargs)
+  "Collects all configuration and derived paths into a plist."
+  (let* ((no-urls (plist-get kwargs :no-urls))
+         (no-gdrive (plist-get kwargs :no-gdrive))
+         (ox-opts-list (plist-get kwargs :ox-opts-list))
+         (no-cite (plist-get kwargs :no-cite))
+         (force (plist-get kwargs :force))
+         (plain (plist-get kwargs :plain))
+         (inhibit-display (plist-get kwargs :inhibit-display))
+         (org-export-with-broken-links
+          (or (plist-get ox-opts-list :with-broken-links) 'mark))
+         (org-export-with-clocks (plist-get ox-opts-list :with-clocks))
+         (org-export-with-date (plist-get ox-opts-list :with-date))
+         (org-export-with-drawers (plist-get ox-opts-list :with-drawers))
+         (org-export-with-latex (plist-get ox-opts-list :with-latex))
+         (org-export-with-properties (plist-get ox-opts-list :with-properties))
+         (org-export-with-sub-superscripts (plist-get ox-opts-list :with-sub-superscripts))
+         (org-export-with-tables (plist-get ox-opts-list :with-tables))
+         (org-export-with-tags (plist-get ox-opts-list :with-tags))
+         (org-export-with-timestamps (plist-get ox-opts-list :with-timestamps))
+         (org-export-with-todo-keywords (plist-get ox-opts-list :with-keywords))
+         ;; NOTE: We need to keep this on else, for some reason, it generates an
+         ;;       empty document for markdown. TOC is controlled with separate
+         ;;       argument WITH-TOC below.
+         org-export-with-toc
+         (org-export-filter-src-block-functions (plist-get ox-opts-list :with-src))
+         (with-toc (or (org-entry-get (point) "WITH_TOC")
+                       (plist-get ox-opts-list :with-toc)))
+         (with-abstract (org-entry-get (point) "WITH_ABSTRACT"))
+         (docs-dir ref-man-export-output-dir)
+         (csl-file (ref-man-export-get-csl-file no-urls))
+         (inhibit-display-final (or inhibit-display (org-entry-get (point) "INHIBIT_DISPLAY")))
+         (citeproc "biblatex")
+         (mathjax-path ref-man-export-mathjax-dir)
+         (pndconf-cmdline-opts
+          `((python . ,ref-man-export-python-executable)
+            (pandoc . ,ref-man-pandoc-executable)
+            (pndconf . "-m pndconf")
+            (config-file . ,(or ref-man-export-pndconf-config-file
+                                (path-join docs-dir "config.ini")))
+            (no-cite-cmd . ,(if no-cite "--no-cite-cmd" ""))
+            (no-citeproc . ,(pcase (org-entry-get (point) "NO_CITEPROC" nil t)
+                              ("t" "--no-citeproc")
+                              ("nil" "")
+                              (_ "")))))
+         (checksum (ref-man-org-buffer-or-file-checksum bufferp))
+         (with-checksum (ref-man-export-check-with-checksum type))
+         (title (ref-man-export-title bufferp))
+         (title-words (split-string (downcase (ref-man--remove-punc title t))))
+         (out-dir (ref-man-export-determine-output-dir type docs-dir title-words))
+         (md-file (ref-man-export-determine-md-file type out-dir title-words checksum with-checksum))
+         (out-file (ref-man-export-determine-out-file type out-dir md-file))
+         (org-file (path-join out-dir (concat (string-join (-take 3 title-words) "-")
+                                              "-" (substring checksum 0 10) ".org")))
+         (initial-metadata (ref-man-export-get-opts md-file type title nil ; bib-file is set to nil here
+                                                    mathjax-path csl-file))
+         (force-export (or force (org-entry-get (point) "FORCE")))
+         (no-confirm (pcase (org-entry-get (point) "NO_CONFIRM" nil t)
+                       ("t" t)
+                       ("nil" nil)
+                       (_ ref-man-export-no-confirm-overwrite)))
+         (pandoc-opts (when-let ((opts (org-entry-get (point) "PANDOC_OPTS")))
+                        (split-string opts "," t "[ \t\n\r]+"))))
+    (list :org-export-with-broken-links org-export-with-broken-links
+          :org-export-with-clocks org-export-with-clocks
+          :org-export-with-date org-export-with-date
+          :org-export-with-drawers org-export-with-drawers
+          :org-export-with-latex org-export-with-latex
+          :org-export-with-properties org-export-with-properties
+          :org-export-with-sub-superscripts org-export-with-sub-superscripts
+          :org-export-with-tables org-export-with-tables
+          :org-export-with-tags org-export-with-tags
+          :org-export-with-toc org-export-with-toc
+          :org-export-with-timestamps org-export-with-timestamps
+          :org-export-with-todo-keywords org-export-with-todo-keywords
+          :org-export-filter-src-block-functions org-export-filter-src-block-functions
+          :with-toc with-toc
+          :with-abstract with-abstract
+          :docs-dir docs-dir
+          :csl-file csl-file
+          :inhibit-display inhibit-display-final
+          :citeproc citeproc
+          :mathjax-path mathjax-path
+          :pndconf-cmdline-opts pndconf-cmdline-opts
+          :checksum checksum
+          :with-checksum with-checksum
+          :title title
+          :title-words title-words
+          :out-dir out-dir
+          :md-file md-file
+          :out-file out-file
+          :org-file org-file
+          :initial-metadata initial-metadata
+          :force force-export
+          :no-confirm no-confirm
+          :pandoc-opts pandoc-opts
+          :bufferp bufferp
+          :type type
+          :no-cite no-cite
+          :no-gdrive no-gdrive
+          :plain plain)))
+
+(defun ref-man-export--preprocess-org-to-temp-md (options merged-metadata)
+  "Preprocess org to md for `ref-man-export-article'.
+ Handle narrowing, metadata extraction, bibtex parsing, YAML header
+generation, and the initial Org-to-Markdown export.  Returns a plist
+containing `:abstract`, `:bibtexs`, `:metadata` (after abstract/sections
+removed), and `:yaml-header` string."
+  (pcase-let* ((`(,bufferp ,type  ,with-abstract ,org-file ,no-gdrive  ,citeproc)
+                (mapcar (lambda (x) (plist-get options x))
+                        '(:bufferp :type :with-abstract :org-file :no-gdrive :citeproc))))
+    (let (abstract bibtexs final-metadata yaml-header)
+      (setq final-metadata merged-metadata) ; Start with merged metadata
+
+      (save-restriction
+        (save-mark-and-excursion
+          (if bufferp
+              (when (eq type 'paper)
+                (user-error "Cannot export type 'paper with full buffer"))
+            (org-narrow-to-subtree))
+
+          (pcase-let ((`(,abs ,-bibs ,-md)
+                       (ref-man-export-get-abstract-bibtexs type final-metadata with-abstract)))
+            (setq abstract abs)
+            (setq bibtexs -bibs)
+            (unless -bibs
+              (setq -md (a-dissoc -md "bibliography")))
+            ;; Update final-metadata with the one returned by ref-man-export-get-abstract-bibtexs
+            (setq final-metadata -md)
+            (setq yaml-header (ref-man-export-generate-yaml-header
+                               type (when (or with-abstract (eq type 'paper)) abstract) final-metadata
+                               (ref-man-export-bib-strings
+                                bibtexs citeproc nil no-gdrive))))
+
+          (goto-char (point-min))
+          (if (eq type 'paper)
+              (ref-man-export-org-to-md type nil (and ref-man-export-paper-version-org-file org-file))
+            ;; Don't export References, they'll be added automatically
+            (ref-man-export-narrow-to-references)
+            (ref-man-export-org-to-md type))))
+      (list :abstract abstract
+            :bibtexs bibtexs
+            :metadata final-metadata ; This metadata is stripped for YAML header
+            :yaml-header yaml-header))))
+
+(defun ref-man-export--process-and-write-md-file (options data)
+  "Takes the temporary Markdown buffer and collected data, applies final Markdown
+fixes, inserts the YAML header, and writes the `.md` file."
+  (pcase-let* ((`(,md-file ,type  ,with-toc ,org-file ,no-cite ,checksum)
+                (mapcar (lambda (x) (plist-get options x))
+                        '(:md-file :type :with-toc :org-file :no-cite :checksum)))
+               (`(,yaml-header ,bibtexs)
+                (mapcar (lambda (x) (plist-get data x))
+                        '(:yaml-header :bibtexs))))
+    (ref-man-export-write-md-file md-file type with-toc yaml-header bibtexs)
+    (when no-cite
+      (ref-man-export-do-housekeeping-bib-files md-file checksum))))
+
+(defun ref-man-export--generate-target-file (options merged-metadata)
+  "Executes the `pndconf` command to create the final PDF/HTML."
+  (pcase-let* ((`(,type  ,md-file ,out-file ,pndconf-cmdline-opts)
+                (mapcar (lambda (x) (plist-get options x))
+                        '(:type :md-file :out-file :pndconf-cmdline-opts)))
+               (template-opt (ref-man-export-fix-template type merged-metadata)))
+    (unless (string= out-file md-file)
+      (ref-man-export-generate-output-file-with-pndconf
+       type md-file template-opt pndconf-cmdline-opts))))
+
+(defun ref-man-export--finalize-output (options data)
+  "Runs post-export hooks and displays the result."
+  (pcase-let* ((`(,inhibit-display ,out-file ,md-file)
+                (mapcar (lambda (x) (plist-get options x))
+                        '(:inhibit-display :out-file :md-file)))
+               (`(,bibtexs ,metadata ,yaml-header)
+                (mapcar (lambda (x) (plist-get data x))
+                        '(:bibtexs :metadata :yaml-header))))
+    (run-hook-with-args 'ref-man-export-post-export-hook
+                        :bibtexs bibtexs :metadata metadata
+                        :yaml-header yaml-header :md-file md-file)
+    (unless inhibit-display
+      (ref-man-export-find-file-other-window-no-ask (or out-file md-file) out-file))))
+
 ;; FIXME: Lexical vars templates-dir csl-dir pandoc-opts are not used
 
 ;; TODO: Exporting images directly as includegraphics in pdf
@@ -1591,11 +1772,8 @@ These options are set in `ref-man-export-article'."
 ;; TODO: Use a pndconf server instead
 ;; TODO: Export can take a while and it would be better to do
 ;;       it in an async process.
-;; TODO: Should convert these args to keywords
 ;; TODO: org export opts should be a separate opts plist
-(defun ref-man-export-article (bufferp type &optional no-urls no-gdrive
-                                       ox-opts-list no-cite force plain
-                                       inhibit-display)
+(defun ref-man-export-article (bufferp type &rest kwargs)
   "Export current org buffer or subtree as an article.
 
 Export to markdown first and then use `pandoc' and `pndconf'.
@@ -1618,92 +1796,63 @@ abstract automatically.
 Types \\='blog and \\='paper put additional metadata in the generated
 files.  See `ref-man-export-blog-extra-opts'.
 
-Optional non-nil NO-URLS means to not include URLs in generated
+Rest of the options KWARGS are supplied as a `plist',
+the keys of which are:
+\\='(:no-urls :no-gdrive :ox-opts-list :no-cite :force :plain :inhibit-display)
+
+:NO-URLS means to not include URLs in generated
 bibliography.  Optional NO-GDRIVE acts similarly for gdrive
 links.  Default is to include both URLS and GDRIVE links.
 
-Optional non-nil OX-OPTS-LIST can be used to change the default
+:OX-OPTS-LIST can be used to change the default
 org-export arguments.
 
-When optional NO-CITE is non-nil, don't use CSL and citeproc.
+When :NO-CITE is non-nil, don't use CSL and citeproc.
 
-Optional argument FORCE generates the file even if the content
-hasn't changed.  The content is checked with `md5'.
+:FORCE generates the file even if the content hasn't changed.  The
+content is checked with `md5'.
 
-Optional PLAIN is to indicate that the document should be
+:PLAIN is to indicate that the document should be
 exported as a plain article and without any journal/conference
 specific formatting.  Helpful for distributing drafts and
-preprints."
+preprints.
+
+:INHIBIT-DISPLAY disables opening of output file in new window."
   (unless (memq type '(blog paper html pdf both))
     (user-error "Type of generation must be one of [blog, paper, html, pdf, both]"))
   (let*
-      ((org-export-with-broken-links
-        (or (plist-get ox-opts-list :with-broken-links) 'mark)) ; mark broken links and they'll be replaced with citations
-       (org-export-with-clocks (plist-get ox-opts-list :with-clocks))
-       (org-export-with-date (plist-get ox-opts-list :with-date))
-       (org-export-with-drawers (plist-get ox-opts-list :with-drawers))
-       (org-export-with-latex (plist-get ox-opts-list :with-latex))    ; Ignore latex and pandoc will handle it
-       (org-export-with-properties (plist-get ox-opts-list :with-properties))
-       (org-export-with-sub-superscripts (plist-get ox-opts-list :with-sub-superscripts))
-       (org-export-with-tables (plist-get ox-opts-list :with-tables))
-       (org-export-with-tags (plist-get ox-opts-list :with-tags))
-       (org-export-with-timestamps (plist-get ox-opts-list :with-timestamps))
-       (org-export-with-todo-keywords (plist-get ox-opts-list :with-keywords))
-       ;; NOTE: We need to keep this on else, for some reason, it generates an
-       ;;       empty document for markdown. TOC is controlled with separate
-       ;;       argument WITH-TOC below.
-       org-export-with-toc
-       (org-export-filter-src-block-functions (plist-get ox-opts-list :with-src))
-       (with-toc (or (org-entry-get (point) "WITH_TOC")
-                     (plist-get ox-opts-list :with-toc)))
-       (with-abstract (org-entry-get (point) "WITH_ABSTRACT"))
-       ;; NOTE: pndconf yaml opts
-       (templates-dir ref-man-export-pandoc-templates-dir)
-       (docs-dir ref-man-export-output-dir) ; where all docs are stored
-       (csl-dir ref-man-export-pandoc-csl-dir)
-       (csl-file (ref-man-export-get-csl-file no-urls))
-       (inhibit-display (or inhibit-display (org-entry-get (point) "INHIBIT_DISPLAY")))
-       (citeproc "biblatex")
-       (mathjax-path ref-man-export-mathjax-dir)
-       ;; NOTE: pndconf opts
-       (pndconf-cmdline-opts
-        `((python . ,ref-man-export-python-executable)
-          (pandoc . ,ref-man-pandoc-executable)
-          (pndconf . "-m pndconf")
-          (config-file . ,(or ref-man-export-pndconf-config-file ; NOTE: This is not used
-                           (path-join docs-dir "config.ini")))
-          (no-cite-cmd . ,(if no-cite "--no-cite-cmd" ""))
-          (no-citeproc . ,(pcase (org-entry-get (point) "NO_CITEPROC" nil t)
-                            ("t" "--no-citeproc")
-                            ("nil" "")
-                            (_ "")))))
-       (checksum (ref-man-org-buffer-or-file-checksum bufferp))
-       (with-checksum (ref-man-export-check-with-checksum type))
-       (title (ref-man-export-title bufferp))
-       (title-words (split-string (downcase (ref-man--remove-punc title t))))
-       (out-dir (ref-man-export-determine-output-dir type docs-dir title-words))
-       (md-file (ref-man-export-determine-md-file type out-dir title-words checksum with-checksum))
-       (out-file (ref-man-export-determine-out-file type out-dir md-file))
-       (org-file (path-join out-dir (concat (string-join (-take 3 title-words) "-")
-                                            "-" (substring checksum 0 10) ".org")))
-       (metadata (ref-man-export-get-opts md-file type title nil ; NOTE: bib-file is set to nil here
-                                          mathjax-path csl-file))
-       (force (or force (org-entry-get (point) "FORCE")))
-       (no-confirm (pcase (org-entry-get (point) "NO_CONFIRM" nil t)
-                     ("t" t)
-                     ("nil" nil)
-                     (_ ref-man-export-no-confirm-overwrite)))
-       (current-prefix-arg nil)
-       (yaml-header "")
-       (ref-man-export-metadata-hook
-        ;; NOTE: Get journal specific metadata only if not exporting as plain
-        (if (and (eq type 'paper) (not plain))
-            (-concat ref-man-export-metadata-hook
-                     '(ref-man-export-get-journal-metadata))
-          ref-man-export-metadata-hook))
-       (pandoc-opts (when-let ((opts (org-entry-get (point) "PANDOC_OPTS")))
-                      (split-string opts "," t "[ \t\n\r]+")))
-       bibtexs template-opt)
+      ((options (ref-man-export--gather-options bufferp type kwargs))
+       ;; Extract relevant options for immediate use
+       (md-file (plist-get options :md-file))
+       (out-dir (plist-get options :out-dir))
+       (out-file (plist-get options :out-file))
+       (with-checksum (plist-get options :with-checksum))
+       (force-export (plist-get options :force))
+       (no-confirm (plist-get options :no-confirm))
+       (type-from-options (plist-get options :type))
+       (plain-from-options (plist-get options :plain))
+       (initial-metadata (plist-get options :initial-metadata))
+       (merged-metadata nil) ; Will be populated after metadata extraction
+       (data nil)) ; Will hold abstract, bibtexs, final-metadata, yaml-header
+
+    (let ((org-export-with-broken-links
+           (or (plist-get options :with-broken-links) 'mark)) ; mark broken links and they'll be replaced with citations
+          (org-export-with-clocks (plist-get options :with-clocks))
+          (org-export-with-date (plist-get options :with-date))
+          (org-export-with-drawers (plist-get options :with-drawers))
+          (org-export-with-latex (plist-get options :with-latex))    ; Ignore latex and pandoc will handle it
+          (org-export-with-properties (plist-get options :with-properties))
+          (org-export-with-sub-superscripts (plist-get options :with-sub-superscripts))
+          (org-export-with-tables (plist-get options :with-tables))
+          (org-export-with-tags (plist-get options :with-tags))
+          (org-export-with-timestamps (plist-get options :with-timestamps))
+          (org-export-with-todo-keywords (plist-get options :with-keywords))
+          ;; NOTE: We need to keep this on else, for some reason, it generates an
+          ;;       empty document for markdown. TOC is controlled with separate
+          ;;       argument WITH-TOC below.
+          org-export-with-toc
+          (org-export-filter-src-block-functions (plist-get options :with-src))
+          (current-prefix-arg nil))
 
     ;; Don't do anything if content is same, unless force is non-nil
     (when (and with-checksum (f-exists? md-file) (f-exists? out-file) (not force)
@@ -1711,57 +1860,36 @@ preprints."
       (ref-man-export-find-file-other-window-no-ask (or out-file md-file) out-file)
       (user-error "Text hasn't changed. Nothing to do here"))
 
-    ;; Get and merge the metadata
-    (ref-man-export-extract-metadata type plain)
-    (setq metadata (-filter #'cdr (a-merge metadata ref-man-export-metadata)))
+    ;; Get and merge the metadata (ref-man-export-extract-metadata and a-merge)
+    ;; Temporarily override ref-man-export-metadata-hook for this call
+    (let ((ref-man-export-metadata-hook
+           (if (and (eq type-from-options 'paper) (not plain-from-options))
+               (-concat ref-man-export-metadata-hook
+                        '(ref-man-export-get-journal-metadata))
+             ref-man-export-metadata-hook)))
+      (ref-man-export-extract-metadata type-from-options plain-from-options))
+    (setq merged-metadata (-filter #'cdr (a-merge initial-metadata ref-man-export-metadata)))
 
-    ;; Fix template and maybe set template-opt
-    (setq template-opt (ref-man-export-fix-template type metadata))
-
+    ;; Create output directory if it doesn't exist
     (unless (f-exists? out-dir) (f-mkdir out-dir))
 
+    ;; Confirm for overwrite
     (when (and (f-exists? md-file) (not no-confirm))
       (unless (y-or-n-p (format "The file with name %s exists.  Replace? "
                                 (f-filename md-file)))
         (user-error "Aborted")))
 
-    ;; Some preprocessing, narrow to buffer and export to markdown in
-    ;; `ref-man-export-temp-md-buf'
-    (save-restriction
-      (save-mark-and-excursion
-        (if bufferp
-            (when (eq type 'paper)
-              (user-error "Cannot export type 'paper with full buffer"))
-          (org-narrow-to-subtree))
-        (pcase-let ((`(,abstract ,-bibtexs ,-metadata)
-                     (ref-man-export-get-abstract-bibtexs type metadata with-abstract)))
-          (setq bibtexs -bibtexs)
-          (setq metadata -metadata)
-          (setq yaml-header (ref-man-export-generate-yaml-header
-                             type (when (or with-abstract (eq type 'paper)) abstract) metadata
-                             (ref-man-export-bib-strings
-                              bibtexs citeproc nil no-gdrive)))) ; NOTE: tmp-bib-file set to nil
-        (goto-char (point-min))
-        (if (eq type 'paper)
-            (ref-man-export-org-to-md type nil (and ref-man-export-paper-version-org-file org-file))
-          ;; Don't export References, they'll be added automatically
-          (ref-man-export-narrow-to-references)
-          (ref-man-export-org-to-md type))))
+    ;; Preprocess Org to temporary Markdown
+    (setq data (ref-man-export--preprocess-org-to-temp-md options merged-metadata))
 
-    ;; Process markdown buffer and write it
-    (ref-man-export-write-md-file md-file type with-toc yaml-header bibtexs)
-    (when no-cite
-      (ref-man-export-do-housekeeping-bib-files md-file checksum))
+    ;; Process and write the Markdown file
+    (ref-man-export--process-and-write-md-file options data)
+
+    ;; 9. Generate target file (PDF/HTML)
+    (ref-man-export--generate-target-file options merged-metadata)
 
     ;; Actual export to target type, unless only markdown was required
-    (unless (string= out-file md-file)
-      (ref-man-export-generate-output-file-with-pndconf
-       type md-file template-opt pndconf-cmdline-opts))
-    (run-hook-with-args 'ref-man-export-post-export-hook
-                        :bibtexs bibtexs :metadata metadata
-                        :yaml-header yaml-header :md-file md-file)
-    (unless inhibit-display
-      (ref-man-export-find-file-other-window-no-ask (or out-file md-file) out-file))))
+    (ref-man-export--finalize-output options data))))
 
 ;; TODO: This is buggy probably because of (util/org "util-org") kind of names
 ;; (defvar ref-man-export-async-paths

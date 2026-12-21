@@ -152,11 +152,7 @@ KEYS must be a comma-delimited string.  Acceptable values are
                  ("keys" . ,keys)))
          (url (ref-man-py-url "s2_get_updated_paper" opts)))
     (message "[ref-man] Fetching updated Semantic Scholar Data for %s" ssid)
-    (with-current-buffer
-        (url-retrieve-synchronously url t) ; silent
-      (goto-char (point-min))
-      (forward-paragraph)
-      (json-read))))
+    (ref-man--get-synchronous-json url t)))
 
 (defun ref-man-ss-fetch-paper-details (ssid &optional update-on-disk)
   "Fetch Semantic Scholar data for ID SSID.
@@ -178,28 +174,14 @@ argument UPDATE-ON-DISK, force update the data in cache."
                              (if update-on-disk "Force fetching" "Fetching")
                              (car idtype-id) (cdr idtype-id))
                     (if fields
-                        (with-current-buffer
-                            (ref-man--post-json-synchronous url data t)
-                          (goto-char (point-min))
-                          (forward-paragraph)
-                          (json-read))
-                      (with-current-buffer
-                          (url-retrieve-synchronously url t) ; silent
-                        (goto-char (point-min))
-                        (forward-paragraph)
-                        (json-read))))))
+                        (ref-man--post-json-synchronous url data t t)
+                      (ref-man--get-synchronous-json url t)))))
     ss-data))
 
 (defun ref-man-ss-fetch-arxiv-references (arxivid)
   "Fetch paper from ArXiv source references for ARXIVID."
-  (let* ((url (ref-man-py-url "arxiv_references" `(("id" . ,arxivid))))
-         (buf (url-retrieve-synchronously url t)))
-    (prog1
-        (with-current-buffer buf
-          (goto-char (point-min))
-          (forward-paragraph)
-          (json-read))
-      (kill-buffer buf))))
+  (let* ((url (ref-man-py-url "arxiv_references" `(("id" . ,arxivid)))))
+    (ref-man--get-synchronous-json url t)))
 
 (defun ref-man-ss-fetch-paper-references (ssid &optional params filters)
   "Fetch paper references for SSID.
@@ -221,14 +203,8 @@ PARAMS: \\='((count . 100))
 FILTERS: \\='((year . ((min . 2012) (max . 2018))))"
   (let* ((url (ref-man-py-url (format "s2_references/%s" ssid) params))
          (buf (if (and filters (cdr filters))
-                  (ref-man--post-json-synchronous url filters t)
-                (url-retrieve-synchronously url t))))
-    (prog1
-        (with-current-buffer buf
-          (goto-char (point-min))
-          (forward-paragraph)
-          (json-read))
-      (kill-buffer buf))))
+                  (ref-man--post-json-synchronous url filters t t)
+                (ref-man--get-synchronous-json url t))))))
 
 (defun ref-man-ss-fetch-paper-citations (ssid &optional params filters)
   "Fetch paper citations for SSID.
@@ -248,16 +224,10 @@ years 2012-2018:
 PARAMS: \\='((count . 100))
 
 FILTERS: \\='((year . ((min . 2012) (max . 2018))))"
-  (let* ((url (ref-man-py-url (format "s2_citations/%s" ssid) params))
-         (buf (if (and filters (cdr filters))
-                  (ref-man--post-json-synchronous url filters t)
-                (url-retrieve-synchronously url t))))
-    (prog1
-        (with-current-buffer buf
-          (goto-char (point-min))
-          (forward-paragraph)
-          (json-read))
-      (kill-buffer buf))))
+  (let* ((url (ref-man-py-url (format "s2_citations/%s" ssid) params)))
+    (if (and filters (cdr filters))
+        (ref-man--post-json-synchronous url filters t)
+      (ref-man--get-synchronous-json url t))))
 
 (defun ref-man-ss-parse-search-result (result)
   "Parse the RESULT of a Semantic Scholar search.
@@ -298,11 +268,7 @@ RESULT should be an alist."
       (user-error "Empty Search String")
     (let* ((opts `(("q" . ,search-string)))
            (url (ref-man-py-url "s2_search" opts))
-           (buf (url-retrieve-synchronously url))
-           (result (with-current-buffer buf
-                     (goto-char (point-min))
-                     (forward-paragraph)
-                     (json-read))))
+           (result (ref-man--get-synchronous-json url)))
       (if (eq (car result) 'error)
           (user-error (format "Error occurred %s" (a-get result 'error)))
         (a-get result 'data)))))
@@ -377,12 +343,8 @@ ids to Semantic Scholar via `ref-man-py' service."
                    (-concat `(("q" . ,search-string)) args)
                  `(("q" . ,search-string))))
          (url (ref-man-py-url "semantic_scholar_search" opts))
-         (buf (if args (ref-man--post-json-synchronous url args)
-                (url-retrieve-synchronously url)))
-         (result (with-current-buffer buf
-                   (goto-char (point-min))
-                   (forward-paragraph)
-                   (json-read)))
+         (result (if args (ref-man--post-json-synchronous url args t)
+                   (ref-man--get-synchronous-json url)))
          (results (if (eq (car result) 'error)
                       (user-error (format "Error occurred %s" (a-get result 'error)))
                     (a-get result 'results))))

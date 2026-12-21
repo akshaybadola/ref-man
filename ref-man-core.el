@@ -649,11 +649,7 @@ at point.  Also kill to kill ring when interactive."
                        (insert maybe-bib)
                        (goto-char (point-min))
                        (ref-man-bibtex-to-csl (bibtex-parse-entry) t)))))
-         (csl (with-current-buffer
-                  (ref-man--post-json-synchronous (ref-man-py-url "get_yaml") bib)
-             (goto-char (point-min))
-             (re-search-forward "\r?\n\r?\n")
-             (concat (buffer-substring-no-properties (point) (point-max))  "\n"))))
+         (csl (concat (ref-man--post-json-synchronous (ref-man-py-url "get_yaml") bib) "\n")))
     (when (numberp maybe-bib)
       (kill-new csl))
     csl))
@@ -782,7 +778,8 @@ CALLBACK is passed as an argument to
 `ref-man--parse-json-callback' decodes the JSON data to elisp
 structures and then calls CALLBACK on it."
   (let ((url-request-extra-headers
-         `(("Content-Type" . "application/json")))
+         `(("Content-Type" . "application/json")
+           ("X-RefMan-Token" . ,ref-man-py-token)))
         (url-request-method "POST")
         (url-request-data
          (encode-coding-string (json-encode data) 'utf-8)))
@@ -796,7 +793,8 @@ are given to ENCODE-FUNC as ARGS and can have any type.  The
 output must be a string.  CALLBACK is used in a similar way to
 `ref-man--post-json'."
   (let ((url-request-extra-headers
-         `(("Content-Type" . "application/json")))
+         `(("Content-Type" . "application/json")
+           ("X-RefMan-Token" . ,ref-man-py-token)))
         (url-request-method "POST")
         (url-request-data
          (encode-coding-string (funcall encode-func args) 'utf-8)))
@@ -1011,6 +1009,42 @@ buffer with that filename."
   (interactive)
   (ref-man-follow-text-link nil t))
 
+(defun ref-man-org-links-not-in-subtree ()
+  "Display a list of entry links which are not in a subtree.
+
+Useful to check which `ref-man' entries (papers) in a subtree are not
+present in the subtree above, e.g. for checking comments."
+  (interactive)
+  (let* ((buf (current-buffer))
+         (pt-headings (save-excursion
+                        (util/capture-point-with-message "Select headings subtree and press RET")))
+         (pt-links (save-excursion
+                     (util/capture-point-with-message "Select links subtree and press RET")))
+         (headings (save-excursion
+                     (goto-char pt-headings)
+                     (util/org-apply-to-subtree-headings
+                      (lambda () `(,(org-entry-get (point) "CUSTOM_ID")
+                                   ,(point)
+                                   ,(org-get-heading t t t t)))
+                      t)))
+         (heading-ids (mapcar 'car headings))
+         (links (save-excursion
+                  (goto-char pt-links)
+                  (util/org-get-text-links (concat "^ +- " util/org-text-link-re) t)))
+         (link-ids (mapcar (lambda (x) (-last-item (split-string (-last-item x) "::#"))) links))
+         (diff (cl-set-difference heading-ids link-ids :test 'equal))
+         (diff-headings (a-gets headings (-uniq diff)))
+         (target (get-buffer-create "*Ref Man Links Diff*")))
+    (with-current-buffer target
+      (erase-buffer)
+      (goto-char (point-min))
+      (seq-do (lambda (x)
+                (ref-man-insert-linked-text
+                 (concat "- " (substring-no-properties (cadr x)) "\n")
+                 buf (car x)))
+              diff-headings))
+    (pop-to-buffer target)))
+
 (defun ref-man-follow-text-link (&optional pop-to open)
   "Read properties at point and jump to the target.
 
@@ -1040,11 +1074,13 @@ With optional OPEN, open the buffer in new window on side."
       (erase-buffer)
       (goto-char (point-min))
       (seq-do (lambda (x)
-                (ref-man-insert-linked-text (concat "- " (substring-no-properties (car x)) "\n")
-                                            buf (nth 1 x))
+                (ref-man-insert-linked-text
+                 (concat "- " (substring-no-properties (car x)) "\n")
+                 buf (nth 1 x))
                 (seq-do (lambda (y)
-                          (ref-man-insert-linked-text (concat "  - " (substring-no-properties (car y)) "\n")
-                                                      (nth 1 y) (nth 2 y)))
+                          (ref-man-insert-linked-text
+                           (concat "  - " (substring-no-properties (car y)) "\n")
+                           (nth 1 y) (nth 2 y)))
                         (a-get dups x)))
               (a-keys dups))))
   (switch-to-buffer "*Ref Man Duplicates*"))
@@ -1070,6 +1106,33 @@ Display the entries if any found in a separate buffer."
               (when headings
                 (setq dups (a-assoc dups (list heading pt) (-concat (a-get dups (list heading pt)) headings)))))))))
     (ref-man-org-display-duplicates (buffer-name (current-buffer)) dups)))
+
+(defun ref-man-org-is-duplicate-heading ()
+  "Message if current entry is a duplicate `ref-man' entry."
+  (interactive)
+  (pcase-let* ((link (util/org-link-get-target-for-internal))
+               (`(,buf ,pt) (if link
+                                (list (find-file-noselect (plist-get link :file))
+                                      (plist-get link :point))
+                              (list (current-buffer)
+                                    (save-excursion
+                                      (org-back-to-heading t)
+                                      (beginning-of-line)
+                                      (point)))))
+               (`(,heading ,cid ,buf-name) (with-current-buffer buf
+                                             (save-excursion
+                                               (goto-char pt)
+                                               (list (org-get-heading t t t t)
+                                                     (org-entry-get (point) "CUSTOM_ID")
+                                                     (buffer-name)))))
+               (maybe-duplicates (ref-man-org-check-for-duplicate-pub heading cid))
+               (duplicates (-keep (lambda (x)
+                                    (unless (and (= pt (a-get x 'POS)) (string= (a-get x 'BUF) buf-name))
+                                      `(,(a-get x 'HEADING) . ,(list (a-get x 'BUF) (a-get x 'POS)))))
+                                  maybe-duplicates)))
+    (if duplicates
+        (message "Duplicates headings found %s" duplicates)
+      (message "No duplicates found"))))
 
 (defun ref-man-org-find-duplicate-headings ()
   "Find duplicate headings for current heading or link under point.
@@ -1308,6 +1371,18 @@ has-body indicates if any text is present."
                             (buffer-substring-no-properties beg end))))))
       (list beg end has-body))))
 
+(defun ref-man-org-insert-prop-list-subr (beg level key val)
+  (goto-char beg)
+  (insert (make-string (1+ level) ? ) (format "- %s: " (capitalize key))
+          (replace-regexp-in-string "\n" "" val))
+  (insert "\n")
+  (goto-char beg)
+  (org-indent-line)
+  (fill-paragraph)
+  (org-end-of-item)
+  (when (org-at-heading-p)
+    (backward-char)))
+
 (defun ref-man-org-insert-prop-list-item (prop
                                           &optional buf keep-current
                                           consolidate-drawers no-newline)
@@ -1332,21 +1407,28 @@ the heading, otherwise delete."
                    (`(,beg ,end ,has-text) (ref-man-org-text-bounds))
                    (text (and has-text (buffer-substring-no-properties beg end)))
                    (splits (and text (-remove #'string-empty-p (split-string text "^ +- "))))
-                   (level (org-current-level)))
-        (unless (-any (lambda (x) (string-match-p (format "^%s: " key) x)) splits)
-          (unless keep-current
-            (when (not (= beg end))
-              (delete-region beg (- end 1))))
-          (goto-char beg)
-          (insert (make-string (1+ level) ? ) (format "- %s: " (capitalize key))
-                  (replace-regexp-in-string "\n" "" val))
-          (insert "\n")
-          (goto-char beg)
-          (org-indent-line)
-          (fill-paragraph)
-          (org-end-of-item)
-          (when (org-at-heading-p)
-            (backward-char)))))))
+                   (level (org-current-level))
+                   (i -1)
+                   (exists (-filter 'car
+                                    (mapcar (lambda (x)
+                                              (progn (setq i (+ 1 i))
+                                                     `(,(string-match-p (format "^%s: " key) x) . ,i)))
+                                            splits))))
+        (cond ((not exists)
+               (ref-man-org-insert-prop-list-subr beg level key val))
+              ((and exists (not keep-current))
+               (let* ((idx (cdar exists))
+                      (prop-text (nth idx splits))
+                      (trailing-newlines (progn (string-match "\\(\n+\\)$" prop-text)
+                                                (match-string 1 prop-text)))
+                      (repl-text (format "%s: %s%s"
+                                         (capitalize key)
+                                         (replace-regexp-in-string "\n" "" val)
+                                         trailing-newlines)))
+                 (replace-regexp-in-region (regexp-quote prop-text) repl-text beg end)
+                 (fill-paragraph)
+                 (org-end-of-item)))
+              (t nil))))))
 
 (defun ref-man-org-insert-abstract-list-item (abs &optional buf keep-current)
   (ref-man-org-insert-prop-list-item (if (consp abs) abs (cons "abstract" abs)) buf keep-current))
@@ -1537,47 +1619,50 @@ to the org buffer by `ref-man--org-bibtex-write-ref-from-assoc'."
     (let ((author-str (mapconcat (lambda (x)
                                    (a-get x 'name))
                                  (a-get entry 'authors) ", "))
-          (indent (make-string (1+ (org-current-level)) ? )))
+          (indent (make-string (1+ (org-current-level)) ? ))
+          (keys '(paperId title authors abstract venue year url corpusId
+                          referenceCount citationCount influentialCitationCount
+                          publicationDate externalIds citations references)))
       (when (and (not no-abstract) (a-get entry 'abstract))
         (ref-man-org-insert-abstract-list-item (cons "abstract" (a-get entry 'abstract)) nil t))
       (insert "\n" indent ":PROPERTIES:\n")
-      (cl-loop for ent in entry
-               do
-               (cond ((or (eq (car ent) 'author) (eq (car ent) 'authors))
-                      (when (not (string-empty-p author-str))
-                        (insert indent ":AUTHOR:" indent
-                                (->> author-str
-                                     (ref-man--build-bib-author)
-                                     (ref-man--fix-curly)
-                                     (ref-man--invert-author-accents))
-                                "\n")))
-                     ((eq (car ent) 'isInfluential)
-                      (if (not (eq (cdr ent) 't))
-                          (insert indent ":ISINFLUENTIAL:" indent "nil" "\n")
-                        (insert ":ISINFLUENTIAL:" indent "t" "\n")))
-                     ((eq (car ent) 'externalIds)
-                      (seq-do
-                       (lambda (x)
-                         (unless (eq (car x) 'CorpusId)
-                           (insert indent (if (string= (upcase (format "%s" (car x))) ":ARXIV:")
-                                                      ":ARXIVID:"
-                                            (upcase (format ":%s:" (car x))))
-                                   indent
-                                   (format "%s" (cdr x)) "\n")))
-                       (cdr ent)))
-                     ((and (eq (car ent) 'url) update-current)
-                      (insert indent ":SS_URL:" indent
-                              (ref-man--replace-non-ascii
-                               (ref-man--fix-curly (format ":%s:" (cdr ent))))
-                              "\n"))
-                     ((and (not (member (car ent) '(abstract references citations corpusId
-                                                             fieldsOfStudy is_open_access
-                                                             topics is_publisher_licensed)))
-                           (cdr ent))
-                      (insert indent (format ":%s:" (upcase (symbol-name (car ent)))) indent
-                              (ref-man--replace-non-ascii
-                               (ref-man--fix-curly (format "%s" (cdr ent))))
-                              "\n"))))
+      (seq-do (lambda (ent)
+                (cond ((or (eq (car ent) 'author) (eq (car ent) 'authors))
+                       (when (not (string-empty-p author-str))
+                         (insert indent ":AUTHOR:" indent
+                                 (->> author-str
+                                      (ref-man--build-bib-author)
+                                      (ref-man--fix-curly)
+                                      (ref-man--invert-author-accents))
+                                 "\n")))
+                      ((eq (car ent) 'isInfluential)
+                       (if (not (eq (cdr ent) 't))
+                           (insert indent ":ISINFLUENTIAL:" indent "nil" "\n")
+                         (insert ":ISINFLUENTIAL:" indent "t" "\n")))
+                      ((eq (car ent) 'externalIds)
+                       (seq-do
+                        (lambda (x)
+                          (unless (eq (car x) 'CorpusId)
+                            (insert indent (if (string= (upcase (format "%s" (car x))) ":ARXIV:")
+                                               ":ARXIVID:"
+                                             (upcase (format ":%s:" (car x))))
+                                    indent
+                                    (format "%s" (cdr x)) "\n")))
+                        (cdr ent)))
+                      ((and (eq (car ent) 'url) update-current)
+                       (insert indent ":SS_URL:" indent
+                               (ref-man--replace-non-ascii
+                                (ref-man--fix-curly (format ":%s:" (cdr ent))))
+                               "\n"))
+                      ((and (not (member (car ent) '(abstract references citations corpusId
+                                                              fieldsOfStudy is_open_access
+                                                              topics is_publisher_licensed)))
+                            (cdr ent))
+                       (insert indent (format ":%s:" (upcase (symbol-name (car ent)))) indent
+                               (ref-man--replace-non-ascii
+                                (ref-man--fix-curly (format "%s" (cdr ent))))
+                               "\n"))))
+              (a-gets* entry keys))
       (insert indent ":END:" "\n")
       (ref-man-org-insert-prop-list-item
        (cons "venue" (format "%s, %s" (a-get entry 'venue) (a-get entry 'year))) nil t)
@@ -1599,7 +1684,8 @@ to the org buffer by `ref-man--org-bibtex-write-ref-from-assoc'."
 ;; TODO: Rename this properly
 ;; TODO: Clean this
 (defun ref-man--org-bibtex-write-ref-from-ss-ref (entry &optional ignore-bibkey-errors
-                                                        update-current no-abstract)
+                                                        update-current no-abstract
+                                                        update-prop-list)
   "Generate an org entry from data fetched from Semantic Scholar.
 
 ENTRY is an alist of a bibliographic property keys and values.
@@ -1638,9 +1724,9 @@ Don't insert abstract with optional non-nil NO-ABSTRACT."
          (cond (venue (cons "venue" (format "%s, %s" venue year)))
                ((-any (lambda (x) (string= (downcase (symbol-name x)) "arxiv")) (a-keys ext-ids))
                 `("venue" . ,(format "Arxiv, %s" year))))
-         nil t)
+         nil (not update-prop-list))
         (setq entry (a-assoc entry 'year year))
-        (ref-man-org-insert-prop-list-item (cons "authors" author-str) nil t)
+        (ref-man-org-insert-prop-list-item (cons "authors" author-str) nil (not update-prop-list))
         (when (and (not no-abstract) (a-get entry 'abstract))
           (ref-man-org-insert-abstract-list-item (cons "abstract" (a-get entry 'abstract)) nil t))
         ;; (unless has-text
@@ -1996,6 +2082,13 @@ See also, `ref-man-org-bibtex-kill-headline-as-bibtex'."
                                                  ref-man-pandoc-executable
                                                  bib)))))
     (kill-new yaml)))
+
+(defun ref-man-org-bibtex-kill-headline-formatted ()
+  "Append to `kill-ring' headline after as formatted bibtex."
+  (interactive)
+  (let* ((bib (ref-man-org-bibtex-read-from-headline nil nil nil t t))
+         (formatted (ref-man-bibtex-format-bibtex bib)))
+    (kill-new formatted)))
 
 (defun ref-man-org-determine-publish-type-fix-props-alist (props-alist &optional allow-misc arxiv-is-article)
   "Get the correct published type and return fixed alist for an org entry properties PROPS-ALIST.
@@ -3259,6 +3352,37 @@ We check AUTHOR and TITLE."
              (> (length (split-string heading))
                 util/org-min-collect-heading-length)))))
 
+(defun ref-man-org-convert-markdown-citations-to-org ()
+  "Convert markdown style citations in subtree to `ref-man' style org links.
+Warn when there are citations which could not be converted."
+  (interactive)
+  (save-restriction
+    (let (left)
+      (org-narrow-to-subtree)
+      (goto-char (point-min))
+      (while (re-search-forward "\\[cite:\\(.+?\\)]" nil t)
+        (replace-match "\\1"))
+      (goto-char (point-min))
+      (while (re-search-forward "@[a-z0-9]+" nil t)
+        (let* ((cid (substring (match-string 0) 1))
+               (start (match-beginning 0))
+               (end (match-end 0))
+               (refs (-keep (lambda (x) (when (string= cid (a-get x 'CUSTOM_ID)) x))
+                            (apply #'-concat
+                                   (a-vals
+                                    (util/org-collected-headings
+                                     'ref-man-org-reference-p nil))))))
+          (if refs
+              (let* ((ref (car refs))
+                     (file (format "file:%s::" (buffer-file-name (get-buffer (a-get ref 'BUF)))))
+                     (custom-id (a-get ref 'CUSTOM_ID))
+                     (citation (format "[[%s#%s][%s]]" file custom-id
+                                       (funcall util/org-citation-function ref))))
+                (replace-region-contents start end citation))
+            (push cid left))))
+      (when left
+        (warn (format "Could not linkify %s" left))))))
+
 (defun ref-man-org-insert-full-heading ()
   "Insert a link to reference.
 
@@ -3457,6 +3581,30 @@ ArXiv"
                ref-man-convert-links-in-subtree-to-headings-fetch--pdfs)))))
     (message "[ref-man] Not in org-mode") nil))
 
+(defun ref-man-bibtex-format-bibtex (text)
+  "Format the BibTeX entry at point as 'Authors, TITLE, Year' and copy it."
+  (with-temp-buffer
+    (insert text)
+    (bibtex-beginning-of-entry)
+    (let* ((raw-author (or (bibtex-text-in-field "author") ""))
+           ;; Replace " and " between authors with ", "
+           (authors (ref-man--build-vernacular-author
+                     (replace-regexp-in-string "[\t\n ]+" " " raw-author)))
+           (authors (let ((splits (split-string authors "and" t " *")))
+                      (string-join
+                       (list (string-join (-butlast splits) ",")
+                             (-last-item splits))
+                       " and ")))
+           ;; Strip outer braces and normalize whitespace in title
+           (raw-title (or (bibtex-text-in-field "title") ""))
+           (title (capitalize (replace-regexp-in-string "[{}]" "" raw-title)))
+           (year (or (bibtex-text-in-field "year") ""))
+           (journal (or (bibtex-text-in-field "journal")
+                        (bibtex-text-in-field "booktitle")
+                        ""))
+           (formatted (format "%s. %s, %s. %s" authors title journal year)))
+      formatted)))
+
 (defun ref-man-bibtex-kill-as-org ()
   "Parse a bibtex entry at point and copy as org heading."
   (interactive)
@@ -3575,7 +3723,7 @@ See `ref-man-fetch-ss-data-for-entry' for details."
       (org-entry-put (point) "PAPERID" (a-get ss-data 'paperId))
       (message "[ref-man] Fetched Semantic Scholar Data"))))
 
-(defun ref-man-org-fetch-ss-data-for-entry (&optional update update-on-disk)
+(defun ref-man-org-fetch-ss-data-for-entry (&optional update update-on-disk update-prop-list)
   "Fetch the Semantic Scholar data for org entry at point.
 
 With optional non-nil UPDATE update the data in data in current entry.
@@ -3588,7 +3736,7 @@ fetched."
     (if (not ss-data)
         (message "[ref-man] Could not retrieve Semantic Scholar data for entry")
       (if update
-          (ref-man--org-bibtex-write-ref-from-ss-ref ss-data nil t)
+          (ref-man--org-bibtex-write-ref-from-ss-ref ss-data nil t nil update-prop-list)
         (unless (org-entry-get (point) "PAPERID")
           (org-entry-put (point) "PAPERID" (a-get ss-data 'paperId)))
         (message "[ref-man] Fetched Semantic Scholar Data")))))
@@ -3754,10 +3902,8 @@ Display buffer.")
                        (org-entry-get (point) "PAPERID")))
          (arxivid (ref-man-org-get-paperid-from-cache ssid))
          (arxivid (or arxivid
-                      (with-temp-url-buffer
-                          (url-retrieve-synchronously
-                           (ref-man-py-url "paperid_to_arxivid" `(("id" . ,ssid))) t)
-                        (string-trim (buffer-substring-no-properties (point) (point-max))))))
+                      (string-trim
+                       (ref-man--get-synchronous (ref-man-py-url "paperid_to_arxivid" `(("id" . ,ssid))) t))))
          (data-func (-partial 'ref-man-ss-fetch-arxiv-references arxivid))
          (insert-func (-rpartial 'ref-man--org-bibtex-write-ref-from-bibtex-parser-alist t nil t)))
     (ref-man-org-display-references-helper data-func insert-func)))
@@ -4898,15 +5044,25 @@ Only works for internal org links."
          (pt (when path (plist-get link :point)))
          (props (when (and buf pt)
                   (with-current-buffer buf
-                    (org-entry-properties pt)))))
+                    (org-entry-properties pt))))
+         (ol (with-current-buffer buf
+               (save-excursion
+                 (goto-char pt)
+                 (let ((beg (car (ref-man-org-text-bounds))))
+                   (goto-char beg)
+                   (org-list-to-lisp)))))
+         (abstract (-filter (lambda (x) (string-match-p "^Abstract:.+" (car x))) (-slice ol 1))))
     (when props
-      (string-join (reverse
-                    (-keep (lambda (x)
-                             (when (member (car x)
-                                           '("TITLE" "AUTHOR" "JOURNAL" "VENUE"
-                                             "YEAR" "CITATIONCOUNT" "NUMCITEDBY" "BOOKTITLE"))
-                               (format "%s: %s" (capitalize (car x)) (cdr x))))
-                           props))
+      (string-join (-concat
+                    (reverse
+                     (-keep (lambda (x)
+                              (when (member (car x)
+                                            '("TITLE" "AUTHOR" "JOURNAL" "VENUE"
+                                              "YEAR" "CITATIONCOUNT" "NUMCITEDBY"
+                                              "BOOKTITLE"))
+                                (format "%s: %s" (capitalize (car x)) (cdr x))))
+                            props))
+                    (when abstract (car abstract)))
                    "\n\n"))))
 
 (defun ref-man-org-try-fetch-arxiv-src ()
@@ -4952,8 +5108,7 @@ Adapted somewhat from `company-quickhelp--show'."
          (margin-right ref-man-peek-margin-right)
          (margin-below ref-man-peek-margin-below) ; (if (< (or (overlay-get ovl 'company-height) 10) 0) 0 (frame-char-height))
          (x-gtk-use-system-tooltips nil)
-         (fg-bg `(,ref-man-peek-fg-color
-                  . ,ref-man-peek-bg-color))
+         (fg-bg `(,ref-man-peek-fg-color . ,ref-man-peek-bg-color))
          (pos (point)))
     (when doc
       (pos-tip-show doc fg-bg pos nil timeout width nil
